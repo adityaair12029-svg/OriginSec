@@ -3,6 +3,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
 import type {
+  DastSummary,
   DnsSignals,
   LighthouseMetrics,
   ScanCoverage,
@@ -14,6 +15,14 @@ import type {
   WebsiteScan,
 } from '../../types/audit';
 import { analyzeAllCategories, buildExecutiveSummary } from './analyzer.js';
+import {
+  auditLegacyTlsProtocols,
+  inspectHtmlCodeSignals,
+  probeCorsOriginReflection,
+  probeGraphqlIntrospection,
+  probeSensitivePathsWithSoft404,
+  scanJsBundlesForSecretsAndApis,
+} from './dastChecks.js';
 import { SCAN_PROFILES } from './profiles.js';
 import { resolveAndVerifyHost, validateTargetUrl } from './ssrf.js';
 
@@ -101,7 +110,15 @@ function updateJob(
  */
 export async function safeFetchText(
   rawUrl: string,
-  options: { timeoutMs?: number; maxBytes?: number; maxRedirects?: number; method?: 'GET' | 'HEAD' } = {}
+  options: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    maxRedirects?: number;
+    method?: 'GET' | 'HEAD' | 'POST';
+    allowJavaScript?: boolean;
+    extraHeaders?: Record<string, string>;
+    bodyText?: string;
+  } = {}
 ): Promise<{
   ok: boolean;
   finalUrl: string;
@@ -189,7 +206,9 @@ export async function safeFetchText(
           'Accept-Language': 'en-US,en;q=0.9',
           'Accept-Encoding': 'gzip, deflate, br',
           'Cache-Control': 'no-cache',
+          ...(options.extraHeaders || {}),
         },
+        ...(method === 'POST' && options.bodyText !== undefined ? { body: options.bodyText } : {}),
       });
       const ttfbMs = Math.round(performance.now() - reqStart);
 
@@ -247,8 +266,12 @@ export async function safeFetchText(
       }
 
       const contentType = headersObj['content-type'] || '';
+      const isAllowedJs =
+        Boolean(options.allowJavaScript) &&
+        (contentType.includes('javascript') || contentType.includes('ecmascript'));
       if (
         contentType &&
+        !isAllowedJs &&
         !contentType.includes('text/') &&
         !contentType.includes('application/xhtml') &&
         !contentType.includes('application/xml') &&
@@ -871,16 +894,23 @@ async function executeScanJob(
     );
     if (job.cancelled) return;
 
-    // 3. Auxiliary policy files & passive dotfile exposure checks
-    updateJob(scanId, 'Fetching auxiliary policy files', 56);
+    // 3. Auxiliary policy files & DAST active/code inspection probes
+    updateJob(scanId, 'Fetching auxiliary policy files', 52);
     const origin = new URL(homeFirst.finalUrl).origin;
-    const auxTimeout = deadlineMs ? Math.min(3500, Math.max(1500, remainingMs() - 3000)) : 4000;
-    const [robotsRes, secTxtRes, sitemapRes, envProbeRes, gitProbeRes] = await Promise.all([
+    const auxTimeout = deadlineMs ? Math.min(3000, Math.max(1400, remainingMs() - 2800)) : 3800;
+    const dastTimeout = deadlineMs ? Math.min(2600, Math.max(1200, remainingMs() - 2400)) : 3400;
+
+    const htmlCodeSignals = inspectHtmlCodeSignals(homeFirst.body || '', homeFirst.finalUrl);
+
+    const [robotsRes, secTxtRes, sitemapRes, sensitiveProbeRes, tlsProtocols, corsProbe] = await Promise.all([
       fetchWithSingleRetry(`${origin}/robots.txt`, { timeoutMs: auxTimeout, maxBytes: 65536 }),
       fetchWithSingleRetry(`${origin}/.well-known/security.txt`, { timeoutMs: auxTimeout, maxBytes: 65536 }),
       fetchWithSingleRetry(`${origin}/sitemap.xml`, { timeoutMs: auxTimeout, maxBytes: 131072 }),
-      safeFetchText(`${origin}/.env`, { timeoutMs: auxTimeout, maxBytes: 8192 }),
-      safeFetchText(`${origin}/.git/HEAD`, { timeoutMs: auxTimeout, maxBytes: 4096 }),
+      probeSensitivePathsWithSoft404(origin, safeFetchText, dastTimeout),
+      isInitialHttps
+        ? auditLegacyTlsProtocols(validated.hostname, resolution.primaryAddress)
+        : Promise.resolve({ tls10Supported: false, tls11Supported: false }),
+      probeCorsOriginReflection(homeFirst.finalUrl, safeFetchText, dastTimeout),
     ]);
 
     const hasRobotsTxt = robotsRes.ok && robotsRes.statusCode === 200;
@@ -891,28 +921,72 @@ async function executeScanJob(
       secTxtRes.body.toLowerCase().includes('contact:');
     const hasSitemapXml = sitemapRes.ok && sitemapRes.statusCode === 200;
 
-    const sensitivePathsExposed: string[] = [];
-    if (
-      envProbeRes.ok &&
-      envProbeRes.statusCode === 200 &&
-      !/<!doctype html|<html/i.test(envProbeRes.body) &&
-      /^[A-Z0-9_]{2,40}=/m.test(envProbeRes.body)
-    ) {
-      sensitivePathsExposed.push('/.env');
-    }
-    if (
-      gitProbeRes.ok &&
-      gitProbeRes.statusCode === 200 &&
-      /^(ref:\s*refs\/|[0-9a-f]{40}\b)/i.test(gitProbeRes.body.trim())
-    ) {
-      sensitivePathsExposed.push('/.git/HEAD');
-    }
+    const sensitivePathsExposed = sensitiveProbeRes.exposed.map((e) => e.path);
 
     updateJob(
       scanId,
       'Fetching auxiliary policy files',
-      62,
-      `robots.txt=${hasRobotsTxt}, security.txt=${hasSecurityTxt}, sitemap.xml=${hasSitemapXml}, exposedPaths=${sensitivePathsExposed.length}`
+      58,
+      `robots.txt=${hasRobotsTxt}, security.txt=${hasSecurityTxt}, sitemap.xml=${hasSitemapXml}, pathsChecked=${sensitiveProbeRes.checkedCount}`
+    );
+
+    // 3b. DAST JS bundle secret/API discovery & GraphQL introspection
+    updateJob(scanId, 'Running DAST code & API probes', 62);
+    let jsInspection = {
+      bundlesInspected: 0,
+      sourceMapsExposed: [] as string[],
+      redactedSecrets: [] as Array<{ scriptUrl: string; type: string; maskedPreview: string }>,
+      discoveredApiEndpoints: [] as string[],
+    };
+    if (!deadlineMs || remainingMs() > 2400) {
+      jsInspection = await scanJsBundlesForSecretsAndApis(
+        htmlCodeSignals.sameOriginScriptUrls,
+        safeFetchText,
+        dastTimeout
+      );
+    }
+
+    const allDiscoveredApis = Array.from(
+      new Set([...htmlCodeSignals.discoveredApiEndpoints, ...jsInspection.discoveredApiEndpoints])
+    )
+      .sort()
+      .slice(0, 30);
+
+    let graphqlIntrospection: DastSummary['graphqlIntrospection'] = {
+      tested: false,
+      endpoint: null,
+      enabled: false,
+      typeCount: 0,
+    };
+    if (!deadlineMs || remainingMs() > 2200) {
+      graphqlIntrospection = await probeGraphqlIntrospection(
+        origin,
+        allDiscoveredApis,
+        safeFetchText,
+        Math.min(2200, dastTimeout)
+      );
+    }
+
+    const dastSummary: DastSummary = {
+      htmlCommentsCount: htmlCodeSignals.suspiciousComments.length,
+      suspiciousHiddenInputsCount: htmlCodeSignals.suspiciousHiddenInputs.length,
+      jsBundlesInspected: jsInspection.bundlesInspected,
+      sourceMapsExposedCount: jsInspection.sourceMapsExposed.length,
+      redactedSecretsCount: jsInspection.redactedSecrets.length,
+      discoveredApiEndpoints: allDiscoveredApis,
+      sensitivePathsChecked: sensitiveProbeRes.checkedCount,
+      sensitivePathsExposed: sensitiveProbeRes.exposed,
+      soft404Filtered: sensitiveProbeRes.soft404Filtered,
+      corsProbe,
+      tlsProtocols,
+      graphqlIntrospection,
+    };
+
+    updateJob(
+      scanId,
+      'Running DAST code & API probes',
+      65,
+      `Inspected ${jsInspection.bundlesInspected} JS bundle(s) · ${allDiscoveredApis.length} API route(s) · ${sensitiveProbeRes.exposed.length} exposed path(s) · CORS ${corsProbe.vulnerable ? 'permissive' : 'guarded'}`
     );
 
     // 4. Homepage DOM + Mixed Content Inspection
@@ -1081,6 +1155,14 @@ async function executeScanJob(
         hasRobotsTxt,
         hasSitemapXml,
         sensitivePathsExposed,
+        sensitivePathDetails: sensitiveProbeRes.exposed,
+        tlsProtocols,
+        corsProbe,
+        htmlSuspiciousComments: htmlCodeSignals.suspiciousComments,
+        htmlSuspiciousHiddenInputs: htmlCodeSignals.suspiciousHiddenInputs,
+        jsSourceMapsExposed: jsInspection.sourceMapsExposed,
+        jsRedactedSecrets: jsInspection.redactedSecrets,
+        graphqlIntrospection,
       },
       {
         scanId,
@@ -1156,6 +1238,7 @@ async function executeScanJob(
       headersSnapshot,
       crawledUrls,
       crawledPageDetails,
+      dastSummary,
     };
 
     updateJob(scanId, 'Generating audit report', 100, `Compiled ${analysis.findings.length} evidence-backed checks (${analysis.postureFingerprint}).`);

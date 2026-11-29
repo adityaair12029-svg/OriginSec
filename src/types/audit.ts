@@ -175,6 +175,45 @@ export interface ScreenshotCaptureInfo {
   error?: string;
 }
 
+export interface ScreenshotCaptureItem extends ScreenshotCaptureInfo {
+  type: 'desktop' | 'full_page' | 'mobile' | 'footer' | 'robots_txt';
+  label: string;
+}
+
+export interface DastSummary {
+  htmlCommentsCount: number;
+  suspiciousHiddenInputsCount: number;
+  jsBundlesInspected: number;
+  sourceMapsExposedCount: number;
+  redactedSecretsCount: number;
+  discoveredApiEndpoints: string[];
+  sensitivePathsChecked: number;
+  sensitivePathsExposed: Array<{ path: string; statusCode: number; snippet: string }>;
+  soft404Filtered: boolean;
+  corsProbe: {
+    testedOrigin: string;
+    allowOrigin: string | null;
+    allowCredentials: boolean;
+    vulnerable: boolean;
+  };
+  tlsProtocols: {
+    tls10Supported: boolean;
+    tls11Supported: boolean;
+  };
+  graphqlIntrospection: {
+    tested: boolean;
+    endpoint: string | null;
+    enabled: boolean;
+    typeCount: number;
+  };
+}
+
+export interface AiCodeFix {
+  title: string;
+  language: string;
+  code: string;
+}
+
 export interface ScanMetrics {
   ttfbMs: number;
   totalResponseTimeMs: number;
@@ -208,6 +247,8 @@ export interface ScanMetrics {
     ttfbMs: number;
   }>;
   screenshot?: ScreenshotCaptureInfo;
+  screenshots?: ScreenshotCaptureItem[];
+  dastSummary?: DastSummary;
 }
 
 export interface ScanFinding {
@@ -258,6 +299,7 @@ export interface WebsiteScan {
   summary: string;
   aiExplanation?: string;
   aiSources?: GroundingSource[];
+  aiFixes?: AiCodeFix[];
   metrics: ScanMetrics;
   findingsCount: FindingsCount;
   scannerVersion: string;

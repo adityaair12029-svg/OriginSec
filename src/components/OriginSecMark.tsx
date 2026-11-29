@@ -7,7 +7,7 @@ interface OriginSecMarkProps {
 }
 
 const LIGHT_LOGO_SRC = '/assets/aistudio/Screenshot_20260821-152942_2b0f49ae.jpg';
-const DARK_LOGO_SRC = '/assets/aistudio/Screenshot_20260809-103828_3b3c6268.jpg';
+const DARK_LOGO_SRC = '/assets/logo-dark-mark.png';
 
 export const OriginSecMark: React.FC<OriginSecMarkProps> = ({ theme, className = 'w-7 h-7' }) => {
   const isDark =
@@ -35,8 +35,8 @@ export const OriginSecMark: React.FC<OriginSecMarkProps> = ({ theme, className =
         alt=""
         loading="eager"
         decoding="sync"
-        className={`absolute inset-0 w-full h-full object-cover object-[50%_52%] mix-blend-screen contrast-125 brightness-110 [mask-image:radial-gradient(circle,black_55%,transparent_82%)] pointer-events-none transition-all duration-150 ${
-          isDark ? 'opacity-100 scale-[1.58]' : 'opacity-0 scale-[1.45]'
+        className={`absolute inset-0 w-full h-full object-contain pointer-events-none transition-all duration-150 ${
+          isDark ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
         }`}
       />
     </span>

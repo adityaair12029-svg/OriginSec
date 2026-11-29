@@ -371,68 +371,144 @@ export function createApiApp() {
       return;
     }
 
-    try {
+    const captureSingleView = async (spec: {
+      type: 'desktop' | 'full_page' | 'mobile' | 'footer' | 'robots_txt';
+      label: string;
+      url: string;
+      width: number;
+      height: number;
+      fullPage?: boolean;
+      isMobile?: boolean;
+      scrollTo?: string;
+    }) => {
       const apiUrl = new URL('https://api.microlink.io/');
-      apiUrl.searchParams.set('url', validated.normalizedUrl);
+      apiUrl.searchParams.set('url', spec.url);
       apiUrl.searchParams.set('screenshot', 'true');
       apiUrl.searchParams.set('meta', 'false');
-      apiUrl.searchParams.set('viewport.width', '1280');
-      apiUrl.searchParams.set('viewport.height', '800');
+      apiUrl.searchParams.set('viewport.width', String(spec.width));
+      apiUrl.searchParams.set('viewport.height', String(spec.height));
       apiUrl.searchParams.set('waitUntil', 'networkidle2');
+      if (spec.fullPage) apiUrl.searchParams.set('fullPage', 'true');
+      if (spec.isMobile) apiUrl.searchParams.set('viewport.isMobile', 'true');
+      if (spec.scrollTo) apiUrl.searchParams.set('scrollTo', spec.scrollTo);
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14500);
-      const mlRes = await fetch(apiUrl.toString(), {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      clearTimeout(timer);
-
-      if (!mlRes.ok) {
-        res.json({
-          available: false,
-          source: 'unavailable',
-          error: `Live capture service returned HTTP ${mlRes.status}.`,
+      const timer = setTimeout(() => controller.abort(), 13500);
+      try {
+        const mlRes = await fetch(apiUrl.toString(), {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
         });
-        return;
-      }
+        clearTimeout(timer);
+        if (!mlRes.ok) {
+          return {
+            type: spec.type,
+            label: spec.label,
+            available: false,
+            source: 'unavailable' as const,
+            error: `Capture service returned HTTP ${mlRes.status}.`,
+          };
+        }
 
-      const payload = (await mlRes.json()) as {
-        status?: string;
-        data?: {
-          url?: string;
-          screenshot?: { url?: string; width?: number; height?: number };
+        const payload = (await mlRes.json()) as {
+          status?: string;
+          data?: {
+            url?: string;
+            screenshot?: { url?: string; width?: number; height?: number };
+          };
         };
-      };
 
-      const shotUrl = payload?.data?.screenshot?.url;
-      if (payload?.status === 'success' && typeof shotUrl === 'string' && shotUrl.startsWith('https://')) {
-        res.json({
-          available: true,
-          source: 'microlink',
-          imageUrl: shotUrl,
-          width: payload.data?.screenshot?.width ?? 1280,
-          height: payload.data?.screenshot?.height ?? 800,
-          finalUrl: payload.data?.url || validated.normalizedUrl,
-          capturedAt: new Date().toISOString(),
-        });
-        return;
+        const shotUrl = payload?.data?.screenshot?.url;
+        if (payload?.status === 'success' && typeof shotUrl === 'string' && shotUrl.startsWith('https://')) {
+          return {
+            type: spec.type,
+            label: spec.label,
+            available: true,
+            source: 'microlink' as const,
+            imageUrl: shotUrl,
+            width: payload.data?.screenshot?.width ?? spec.width,
+            height: payload.data?.screenshot?.height ?? spec.height,
+            finalUrl: payload.data?.url || spec.url,
+            capturedAt: new Date().toISOString(),
+          };
+        }
+
+        return {
+          type: spec.type,
+          label: spec.label,
+          available: false,
+          source: 'unavailable' as const,
+          error: 'Target page prevented automated browser capture.',
+        };
+      } catch (err) {
+        clearTimeout(timer);
+        return {
+          type: spec.type,
+          label: spec.label,
+          available: false,
+          source: 'unavailable' as const,
+          error:
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Live browser screenshot timed out.'
+              : 'Live screenshot service temporarily unreachable.',
+        };
       }
+    };
 
-      res.json({
-        available: false,
-        source: 'unavailable',
-        error: 'Target page prevented automated browser capture.',
-      });
-    } catch (err) {
-      res.json({
-        available: false,
-        source: 'unavailable',
-        error: err instanceof Error && err.name === 'AbortError'
-          ? 'Live browser screenshot timed out.'
-          : 'Live screenshot service temporarily unreachable.',
-      });
-    }
+    const targetOrigin = new URL(validated.normalizedUrl).origin;
+    const screenshots = await Promise.all([
+      captureSingleView({
+        type: 'desktop',
+        label: 'Desktop (1440×900)',
+        url: validated.normalizedUrl,
+        width: 1440,
+        height: 900,
+      }),
+      captureSingleView({
+        type: 'full_page',
+        label: 'Full Page',
+        url: validated.normalizedUrl,
+        width: 1440,
+        height: 900,
+        fullPage: true,
+      }),
+      captureSingleView({
+        type: 'mobile',
+        label: 'Mobile (390×844)',
+        url: validated.normalizedUrl,
+        width: 390,
+        height: 844,
+        isMobile: true,
+      }),
+      captureSingleView({
+        type: 'footer',
+        label: 'Footer & Links',
+        url: validated.normalizedUrl,
+        width: 1440,
+        height: 900,
+        scrollTo: 'footer',
+      }),
+      captureSingleView({
+        type: 'robots_txt',
+        label: 'robots.txt Proof',
+        url: `${targetOrigin}/robots.txt`,
+        width: 1280,
+        height: 720,
+      }),
+    ]);
+
+    const primary = screenshots.find((s) => s.available) || screenshots[0];
+    res.json({
+      available: primary.available,
+      source: primary.source,
+      imageUrl: primary.imageUrl,
+      width: primary.width,
+      height: primary.height,
+      finalUrl: primary.finalUrl || validated.normalizedUrl,
+      capturedAt: primary.capturedAt,
+      error: primary.error,
+      screenshots,
+    });
   }));
 
   app.get('/api/scans/:scanId/progress', asyncHandler(async (req, res) => {
@@ -660,6 +736,7 @@ export function createApiApp() {
     res.json({
       explanation: result.explanation,
       sources: result.sources || [],
+      fixes: result.fixes || [],
       generatedAt: new Date().toISOString(),
     });
   }));

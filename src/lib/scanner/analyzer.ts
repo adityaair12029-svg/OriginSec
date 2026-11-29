@@ -30,6 +30,14 @@ export interface SecurityAnalysisInput {
   hasRobotsTxt: boolean;
   hasSitemapXml: boolean;
   sensitivePathsExposed?: string[];
+  sensitivePathDetails?: Array<{ path: string; statusCode: number; snippet: string }>;
+  tlsProtocols?: { tls10Supported: boolean; tls11Supported: boolean };
+  corsProbe?: { testedOrigin: string; allowOrigin: string | null; allowCredentials: boolean; vulnerable: boolean };
+  htmlSuspiciousComments?: string[];
+  htmlSuspiciousHiddenInputs?: Array<{ name: string; preview: string }>;
+  jsSourceMapsExposed?: string[];
+  jsRedactedSecrets?: Array<{ scriptUrl: string; type: string; maskedPreview: string }>;
+  graphqlIntrospection?: { tested: boolean; endpoint: string | null; enabled: boolean; typeCount: number };
 }
 
 export interface FrontendAnalysisInput {
@@ -838,26 +846,31 @@ export function analyzeAllCategories(
     });
   }
 
-  // 1i. Sensitive File & Metadata Exposure (/.env, /.git/HEAD)
+  // 1i. Sensitive File & Metadata Exposure (/.env, /.git/HEAD, config, SQL dumps, OpenAPI)
   if (Array.isArray(secInput.sensitivePathsExposed)) {
     const exposed = [...secInput.sensitivePathsExposed].sort();
+    const details = [...(secInput.sensitivePathDetails || [])].sort((a, b) => a.path.localeCompare(b.path));
     if (exposed.length > 0) {
+      const detailText =
+        details.length > 0
+          ? details.map((d) => `${d.path} (${d.snippet})`).join(' | ')
+          : `Exposed path(s): ${exposed.join(', ')}`;
       push({
         ruleId: 'SEC_EXPOSED_SENSITIVE_PATHS',
         subCategory: 'infrastructure',
         confidence: 'verified_direct',
         category: 'security',
-        title: 'Sensitive Configuration or VCS File Publicly Accessible',
+        title: 'Sensitive Configuration, Dump, or VCS File Publicly Accessible',
         severity: 'critical',
         priorityGroup: 'fix_immediately',
-        description: `Passive probe detected ${exposed.length} sensitive configuration or source metadata path(s) returning HTTP 200 content.`,
-        evidence: `Exposed path(s): ${exposed.join(', ')}`,
+        description: `Soft-404-filtered probe detected ${exposed.length} sensitive configuration, repository, or diagnostic path(s) returning live content.`,
+        evidence: detailText.slice(0, 1800),
         affectedUrl: secInput.finalUrl,
         observedValue: exposed.join(', '),
-        impact: 'Exposed .env files or .git repositories can disclose database credentials, API keys, and proprietary source code.',
-        recommendation: 'Block public HTTP access to hidden dotfiles (/.env, /.git) at the web server or CDN edge immediately and rotate any exposed secrets.',
-        remediation: 'location ~ /\\. { deny all; return 404; }',
-        verification: 'Confirm GET /.env and GET /.git/HEAD return HTTP 403 or 404.',
+        impact: 'Exposed .env files, config dumps, or .git repositories can disclose database credentials, API keys, and proprietary source code.',
+        recommendation: 'Block public HTTP access to hidden dotfiles and sensitive artifacts at the web server or CDN edge immediately and rotate any exposed secrets.',
+        remediation: 'location ~ /\\.(env|git|DS_Store) { deny all; return 404; }',
+        verification: 'Confirm GET /.env, /.git/HEAD, and /config.json return HTTP 403 or 404.',
         status: 'open',
       });
     } else {
@@ -866,20 +879,208 @@ export function analyzeAllCategories(
         subCategory: 'infrastructure',
         confidence: 'verified_direct',
         category: 'security',
-        title: 'Common Sensitive Paths Protected (/.env & /.git)',
+        title: 'Common Sensitive Paths Protected (/.env, /.git & Configs)',
         severity: 'passed',
         priorityGroup: 'best_practice',
-        description: 'Passive probes verified /.env and /.git/HEAD do not expose secret keys or repository metadata.',
-        evidence: 'GET /.env and GET /.git/HEAD did not return exposed configuration or git refs.',
+        description: 'Soft-404-filtered probes verified common sensitive dotfiles, VCS metadata, and SQL/config dumps are not publicly exposed.',
+        evidence: 'Probed /.env, /.env.local, /.git/HEAD, /.git/config, /config.json, /backup.sql, and /openapi.json without exposed secrets.',
         affectedUrl: secInput.finalUrl,
         observedValue: 'Protected (Not Exposed)',
         impact: 'Reduces accidental credential and source-code leakage.',
-        recommendation: 'Keep dotfile blocking rules enforced across all environments.',
+        recommendation: 'Keep dotfile and sensitive artifact blocking rules enforced across all environments.',
         remediation: 'No action required.',
-        verification: 'Verified via passive path probes.',
+        verification: 'Verified via soft-404-filtered path probes.',
         status: 'passed',
       });
     }
+  }
+
+  // 1j. Legacy TLS 1.0 / 1.1 Protocol Audit
+  if (secInput.isHttps && secInput.tlsProtocols) {
+    const legacyVersions: string[] = [];
+    if (secInput.tlsProtocols.tls10Supported) legacyVersions.push('TLS 1.0');
+    if (secInput.tlsProtocols.tls11Supported) legacyVersions.push('TLS 1.1');
+    if (legacyVersions.length > 0) {
+      push({
+        ruleId: 'SEC_TLS_LEGACY',
+        subCategory: 'tls',
+        confidence: 'verified_direct',
+        category: 'security',
+        title: `Deprecated TLS Protocol Accepted (${legacyVersions.join(' & ')})`,
+        severity: 'high',
+        priorityGroup: 'fix_immediately',
+        description: `The server negotiated deprecated ${legacyVersions.join(' and ')} handshakes on port 443. Modern compliance standards (PCI-DSS / RFC 8996) require TLS 1.2+.`,
+        evidence: `TLS 1.0 accepted=${secInput.tlsProtocols.tls10Supported}, TLS 1.1 accepted=${secInput.tlsProtocols.tls11Supported}`,
+        affectedUrl: secInput.finalUrl,
+        observedValue: legacyVersions.join(', '),
+        impact: 'Legacy TLS versions are vulnerable to downgrade and cipher attacks and fail modern compliance baselines.',
+        recommendation: 'Disable TLS 1.0 and TLS 1.1 on your edge load balancer / reverse proxy and enforce TLSv1.2 + TLSv1.3.',
+        remediation: 'Nginx: ssl_protocols TLSv1.2 TLSv1.3;',
+        verification: 'Re-test port 443 with TLSv1 and TLSv1.1 disabled.',
+        status: 'open',
+      });
+    } else if (secInput.tls.available) {
+      push({
+        ruleId: 'SEC_TLS_LEGACY',
+        subCategory: 'tls',
+        confidence: 'verified_direct',
+        category: 'security',
+        title: 'Legacy TLS 1.0 & 1.1 Disabled',
+        severity: 'passed',
+        priorityGroup: 'best_practice',
+        description: 'Port 443 rejected deprecated TLS 1.0 and TLS 1.1 protocol handshakes.',
+        evidence: 'TLSv1=rejected, TLSv1.1=rejected',
+        affectedUrl: secInput.finalUrl,
+        observedValue: 'TLS 1.2+ only',
+        impact: 'Prevents protocol downgrade to deprecated encryption standards.',
+        recommendation: 'Continue enforcing TLS 1.2 and TLS 1.3.',
+        remediation: 'No action required.',
+        verification: 'Verified via direct TLS version handshake probes.',
+        status: 'passed',
+      });
+    }
+  }
+
+  // 1k. Active CORS Origin Reflection Audit
+  if (secInput.corsProbe) {
+    if (secInput.corsProbe.vulnerable) {
+      push({
+        ruleId: 'SEC_CORS_MISCONFIG',
+        subCategory: 'headers',
+        confidence: 'verified_direct',
+        category: 'security',
+        title: 'Permissive CORS Origin Reflection or Credentialed Wildcard',
+        severity: 'high',
+        priorityGroup: 'fix_immediately',
+        description: 'Probing with an untrusted Origin header observed arbitrary origin reflection or wildcard CORS paired with Access-Control-Allow-Credentials: true.',
+        evidence: `Tested Origin: ${secInput.corsProbe.testedOrigin} -> ACAO: ${secInput.corsProbe.allowOrigin || 'none'}, ACAC: ${secInput.corsProbe.allowCredentials}`,
+        affectedUrl: secInput.finalUrl,
+        observedValue: `ACAO=${secInput.corsProbe.allowOrigin || 'none'}`,
+        impact: 'Untrusted third-party origins may read authenticated cross-origin responses in visitor browsers.',
+        recommendation: 'Validate the request Origin against a strict static allowlist before setting Access-Control-Allow-Origin.',
+        remediation: 'const allowed = ["https://app.yourdomain.com"]; if (allowed.includes(origin)) res.setHeader("Access-Control-Allow-Origin", origin);',
+        verification: 'Send a request with an arbitrary Origin header and verify ACAO is omitted.',
+        status: 'open',
+      });
+    } else {
+      push({
+        ruleId: 'SEC_CORS_MISCONFIG',
+        subCategory: 'headers',
+        confidence: 'verified_direct',
+        category: 'security',
+        title: 'CORS Origin Reflection Guarded',
+        severity: 'passed',
+        priorityGroup: 'best_practice',
+        description: 'Sending an untrusted Origin probe did not trigger arbitrary origin reflection or credentialed wildcard CORS.',
+        evidence: `Tested Origin: ${secInput.corsProbe.testedOrigin} -> ACAO: ${secInput.corsProbe.allowOrigin || 'Not returned'}`,
+        affectedUrl: secInput.finalUrl,
+        observedValue: secInput.corsProbe.allowOrigin || 'Origin rejected / omitted',
+        impact: 'Prevents unauthorized cross-origin data reading.',
+        recommendation: 'Maintain explicit origin allowlists across API routes.',
+        remediation: 'No action required.',
+        verification: 'Verified via untrusted Origin header probe.',
+        status: 'passed',
+      });
+    }
+  }
+
+  // 1l. Client-Side JS Bundle Secrets & Source Map Exposure
+  if (Array.isArray(secInput.jsRedactedSecrets) && secInput.jsRedactedSecrets.length > 0) {
+    const sortedSecrets = [...secInput.jsRedactedSecrets].sort((a, b) => a.type.localeCompare(b.type));
+    push({
+      ruleId: 'SEC_JS_SECRETS',
+      subCategory: 'content',
+      confidence: 'verified_direct',
+      category: 'security',
+      title: 'High-Confidence Secret Pattern Detected in Public JS Bundle',
+      severity: 'critical',
+      priorityGroup: 'fix_immediately',
+      description: `Client-side JavaScript inspection matched ${sortedSecrets.length} high-confidence credential pattern(s). Values are redacted below.`,
+      evidence: sortedSecrets
+        .slice(0, 5)
+        .map((s) => `${s.type}: ${s.maskedPreview} (${s.scriptUrl})`)
+        .join(' | ')
+        .slice(0, 1800),
+      affectedUrl: sortedSecrets[0].scriptUrl,
+      observedValue: `${sortedSecrets.length} redacted secret match(es)`,
+      impact: 'Secrets embedded in frontend JS bundles are readable by every visitor and must be rotated immediately.',
+      recommendation: 'Move private credentials to server-side environment variables and revoke/rotate matched keys.',
+      remediation: 'Use server-side /api/* proxy endpoints with process.env secrets instead of bundling server keys into client JS.',
+      verification: 'Rebuild client bundle without secrets and confirm zero matches remain.',
+      status: 'open',
+    });
+  } else if (Array.isArray(secInput.jsSourceMapsExposed) && secInput.jsSourceMapsExposed.length > 0) {
+    const sortedMaps = [...secInput.jsSourceMapsExposed].sort();
+    push({
+      ruleId: 'SEC_JS_SECRETS',
+      subCategory: 'content',
+      confidence: 'verified_direct',
+      category: 'security',
+      title: 'Public JavaScript Source Map Directives Exposed',
+      severity: 'medium',
+      priorityGroup: 'fix_soon',
+      description: `Found ${sortedMaps.length} production JavaScript bundle(s) advertising public sourceMappingURL references.`,
+      evidence: sortedMaps.slice(0, 5).join(' | ').slice(0, 1800),
+      affectedUrl: secInput.finalUrl,
+      observedValue: `${sortedMaps.length} source map reference(s)`,
+      impact: 'Public source maps reveal unminified original application source code, internal route logic, and comments.',
+      recommendation: 'Disable public source map upload/references in production builds or restrict .map access to internal observability.',
+      remediation: 'Vite: build: { sourcemap: false } (or "hidden" for Sentry-only upload)',
+      verification: 'Inspect deployed JS bundles and confirm //# sourceMappingURL= is omitted.',
+      status: 'open',
+    });
+  }
+
+  // 1m. HTML Comment / Sensitive Hidden Input Exposure
+  const htmlComments = [...(secInput.htmlSuspiciousComments || [])].sort();
+  const hiddenInputs = [...(secInput.htmlSuspiciousHiddenInputs || [])].sort((a, b) => a.name.localeCompare(b.name));
+  if (htmlComments.length > 0 || hiddenInputs.length > 0) {
+    push({
+      ruleId: 'SEC_HTML_EXPOSURE',
+      subCategory: 'content',
+      confidence: 'static_html',
+      category: 'security',
+      title: 'Internal Comments or Sensitive Hidden Form Inputs in HTML',
+      severity: hiddenInputs.length > 0 ? 'medium' : 'low',
+      priorityGroup: hiddenInputs.length > 0 ? 'fix_soon' : 'best_practice',
+      description: `HTML source inspection found ${htmlComments.length} internal/debug HTML comment(s) and ${hiddenInputs.length} sensitive hidden input field(s).`,
+      evidence: [
+        htmlComments.length > 0 ? `Comments: ${htmlComments.slice(0, 3).join(' | ')}` : null,
+        hiddenInputs.length > 0 ? `Hidden inputs: ${hiddenInputs.map((i) => `${i.name}=${i.preview}`).join(', ')}` : null,
+      ]
+        .filter(Boolean)
+        .join(' ; ')
+        .slice(0, 1800),
+      affectedUrl: secInput.finalUrl,
+      observedValue: `${htmlComments.length} comment(s), ${hiddenInputs.length} hidden input(s)`,
+      impact: 'Developer comments and hidden credential/role inputs leak internal implementation notes or client-tamperable parameters.',
+      recommendation: 'Strip developer comments in production templates and never place secrets or trust flags in hidden form fields.',
+      remediation: 'Remove debug comments from production HTML and enforce authorization state strictly server-side.',
+      verification: 'Inspect raw HTML source and verify clean markup.',
+      status: 'open',
+    });
+  }
+
+  // 1n. GraphQL Introspection Audit
+  if (secInput.graphqlIntrospection?.enabled) {
+    push({
+      ruleId: 'SEC_GRAPHQL_INTROSPECTION',
+      subCategory: 'api',
+      confidence: 'verified_direct',
+      category: 'security',
+      title: 'GraphQL Introspection Enabled in Production',
+      severity: 'medium',
+      priorityGroup: 'fix_soon',
+      description: `Read-only introspection query at ${secInput.graphqlIntrospection.endpoint || '/graphql'} returned ${secInput.graphqlIntrospection.typeCount} schema types.`,
+      evidence: `Endpoint: ${secInput.graphqlIntrospection.endpoint || '/graphql'} | __schema.types count: ${secInput.graphqlIntrospection.typeCount}`,
+      affectedUrl: `${new URL(secInput.finalUrl).origin}${secInput.graphqlIntrospection.endpoint || '/graphql'}`,
+      observedValue: `${secInput.graphqlIntrospection.typeCount} types exposed`,
+      impact: 'Public GraphQL introspection reveals every query, mutation, and internal object type to external attackers.',
+      recommendation: 'Disable GraphQL schema introspection in production environments unless explicitly intended for public API consumers.',
+      remediation: 'Apollo Server: introspection: process.env.NODE_ENV !== "production"',
+      verification: 'Send { __schema { types { name } } } and verify introspection is rejected.',
+      status: 'open',
+    });
   }
 
   // =========================================================================

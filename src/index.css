@@ -164,6 +164,11 @@ code, pre, .font-mono {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .animate-fade-up {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
   .btn-lighting::after,
   .card-lighting::before,
   .theme-switch-beam {

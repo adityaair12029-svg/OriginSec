@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import type { GroundingSource, WebsiteScan } from '../../types/audit';
+import type { AiCodeFix, GroundingSource, WebsiteScan } from '../../types/audit';
 
 export function isGeminiConfigured(): boolean {
   const key = process.env.GEMINI_API_KEY;
@@ -36,6 +36,25 @@ export function extractGroundingSources(chunks: unknown): GroundingSource[] {
   }
 
   return sources;
+}
+
+export function extractCodeFixesFromMarkdown(markdownText: string): AiCodeFix[] {
+  const fixes: AiCodeFix[] = [];
+  const regex = /(?:^|\n)(?:#{1,4}\s*([^\n]+)\n+)?```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(markdownText)) !== null) {
+    const heading = (match[1] || '').replace(/[*_`]/g, '').trim();
+    const language = (match[2] || 'text').trim().toLowerCase() || 'text';
+    const code = (match[3] || '').trim();
+    if (!code || code.length < 8) continue;
+    fixes.push({
+      title: heading || `${language.toUpperCase()} Remediation Snippet`,
+      language,
+      code,
+    });
+    if (fixes.length >= 6) break;
+  }
+  return fixes;
 }
 
 function buildSanitizedScanContext(
@@ -79,7 +98,7 @@ function buildSanitizedScanContext(
 export async function explainScanFindingsWithGemini(params: {
   scan: Pick<WebsiteScan, 'normalizedDomain' | 'targetUrl' | 'scores' | 'coverage' | 'metrics' | 'findings'>;
   audience: 'owner' | 'developer';
-}): Promise<{ available: boolean; explanation?: string; sources?: GroundingSource[]; error?: string }> {
+}): Promise<{ available: boolean; explanation?: string; sources?: GroundingSource[]; fixes?: AiCodeFix[]; error?: string }> {
   if (!isGeminiConfigured()) {
     return {
       available: false,
@@ -99,7 +118,7 @@ export async function explainScanFindingsWithGemini(params: {
   const sanitizedContext = buildSanitizedScanContext(params.scan);
   const audienceInstruction =
     params.audience === 'developer'
-      ? 'Write a concise, actionable technical remediation brief for a full-stack/DevOps engineer. Include exact priority order (Fix Immediately, Fix Soon, Optimizations), concrete server/header/HTML guidance, and reference current OWASP/MDN standards via Google Search where helpful.'
+      ? 'Write a concise, actionable technical remediation brief for a full-stack/DevOps engineer. Include exact priority order (Fix Immediately, Fix Soon, Optimizations), concrete copy-paste configuration blocks in fenced code blocks with clear ### headings (e.g. Nginx, Express, or Next.js headers), and reference current OWASP/MDN standards via Google Search where helpful.'
       : 'Write a clear, non-jargon executive briefing for a website owner explaining what the observed findings mean for visitor trust, security, and speed, and which 3 priorities to tackle first.';
 
   try {
@@ -107,7 +126,7 @@ export async function explainScanFindingsWithGemini(params: {
       model: 'gemini-4-hydrogen',
       contents: `Analyze ONLY the following verified OriginSec scan evidence for ${sanitizedContext.domain}. Do NOT invent any vulnerabilities, scores, or checks that are not present in this JSON. Explicitly note when database/hosting/backup checks were not assessed due to missing integrations.\n\nEvidence JSON:\n${JSON.stringify(sanitizedContext, null, 2)}`,
       config: {
-        systemInstruction: `You are an objective cybersecurity and web quality analyst for OriginSec. ${audienceInstruction} Label your output clearly as an AI-generated interpretation of verified deterministic scan evidence. Keep response under 450 words.`,
+        systemInstruction: `You are an objective cybersecurity and web quality analyst for OriginSec. ${audienceInstruction} Label your output clearly as an AI-generated interpretation of verified deterministic scan evidence. Keep response under 520 words.`,
         tools: [{ googleSearch: {} }],
       },
     });
@@ -118,7 +137,8 @@ export async function explainScanFindingsWithGemini(params: {
     }
 
     const sources = extractGroundingSources(response.candidates?.[0]?.groundingMetadata?.groundingChunks);
-    return { available: true, explanation: text, sources };
+    const fixes = params.audience === 'developer' ? extractCodeFixesFromMarkdown(text) : [];
+    return { available: true, explanation: text, sources, fixes };
   } catch (err) {
     return {
       available: true,

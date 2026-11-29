@@ -45,6 +45,7 @@ import {
 } from './lib/firebase/client';
 import { ORDERED_PROGRESS_STAGES, SCAN_PROFILES } from './lib/scanner/profiles';
 import type {
+  AiCodeFix,
   BackupStatusRecord,
   GroundingSource,
   IntegrationRecord,
@@ -549,11 +550,14 @@ export default function App() {
         const shotData = await screenshotPromise;
         if (scanCancelledRef.current) return;
 
+        const shotList = Array.isArray(shotData?.screenshots) ? shotData.screenshots : undefined;
+        const capturedCount = shotList ? shotList.filter((s: { available?: boolean }) => s.available).length : shotData?.available ? 1 : 0;
+
         const screenshotLogEntry = {
           stage: 'Capturing live browser screenshot',
           status: 'completed' as const,
           detail: shotData?.available
-            ? `Captured live ${shotData.width || 1280}×${shotData.height || 800} browser preview`
+            ? `Captured ${capturedCount} live browser view(s) (${shotData.width || 1440}×${shotData.height || 900})`
             : shotData?.error || 'Live screenshot unavailable for target; text & protocol audit verified',
           timestamp: new Date().toISOString(),
         };
@@ -563,6 +567,7 @@ export default function App() {
           metrics: {
             ...rawReport.metrics,
             screenshot: shotData || { available: false, source: 'unavailable' },
+            ...(shotList ? { screenshots: shotList } : {}),
           },
           stagesLog: [...baseLogs, screenshotLogEntry],
         };
@@ -769,7 +774,7 @@ export default function App() {
   const handleGenerateAiBrief = async (
     scan: WebsiteScan,
     audience: 'owner' | 'developer'
-  ): Promise<{ text: string; sources?: GroundingSource[] } | null> => {
+  ): Promise<{ text: string; sources?: GroundingSource[]; fixes?: AiCodeFix[] } | null> => {
     setIsGeneratingAi(true);
     setAiError(null);
     try {
@@ -788,13 +793,14 @@ export default function App() {
         return null;
       }
       const sources: GroundingSource[] = Array.isArray(data.sources) ? data.sources : [];
+      const fixes: AiCodeFix[] = Array.isArray(data.fixes) ? data.fixes : [];
       if (user && data.explanation) {
         await attachAiExplanationToScan(scan.scanId, data.explanation).catch(() => {});
       }
       setSelectedReport((prev) =>
-        prev ? { ...prev, aiExplanation: data.explanation, aiSources: sources } : prev
+        prev ? { ...prev, aiExplanation: data.explanation, aiSources: sources, aiFixes: fixes } : prev
       );
-      return { text: data.explanation as string, sources };
+      return { text: data.explanation as string, sources, fixes };
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Network error calling AI service.');
       return null;

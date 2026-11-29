@@ -13,7 +13,17 @@ import { runScanJobAndWait } from './engine';
 import { createApiApp } from '../server/app';
 import { buildScanHistoryCsvContent } from '../export/exporters';
 import { buildWebsiteScoreTrends } from './trends';
-import { extractGroundingSources } from '../server/gemini';
+import { extractCodeFixesFromMarkdown, extractGroundingSources } from '../server/gemini';
+import {
+  createSoft404Fingerprint,
+  evaluateCorsHeaders,
+  inspectHtmlCodeSignals,
+  inspectJsBundleText,
+  isSoft404Response,
+  redactEnvSnippet,
+  redactSecretMatch,
+  validateSensitivePathContent,
+} from './dastChecks';
 import { verifyFirebaseJwtWithCerts } from '../server/auth';
 import type { ScanCoverage, WebsiteScan } from '../../types/audit';
 
@@ -698,6 +708,199 @@ test('OriginSec vercel.json headers and index.html pass all fixable security, SE
   }
   assert.ok(html.includes('ca-pub-8553738834266214'));
   assert.ok(headersMap['content-security-policy'].includes('https://pagead2.googlesyndication.com'));
+});
+
+test('DAST soft-404 fingerprint filters SPA HTML catch-alls while catching real redacted .env & .git/HEAD', () => {
+  const spaCatchAllHtml = '<!doctype html><html><head><title>App</title></head><body><div id="root"></div></body></html>';
+  const fp = createSoft404Fingerprint(200, spaCatchAllHtml, 'text/html');
+  assert.equal(fp.isHtml, true);
+
+  assert.equal(
+    isSoft404Response(
+      { statusCode: 200, body: spaCatchAllHtml, headers: { 'content-type': 'text/html' } },
+      fp
+    ),
+    true
+  );
+
+  const envBody = 'DATABASE_URL=postgres://user:supersecret99@db.internal:5432/prod\nSTRIPE_SECRET=sk_live_51RealKeyABCDEFGH123456';
+  assert.equal(
+    isSoft404Response({ statusCode: 200, body: envBody, headers: { 'content-type': 'text/plain' } }, fp),
+    false
+  );
+  const envValidation = validateSensitivePathContent('/.env', envBody, 'text/plain');
+  assert.equal(envValidation.valid, true);
+  assert.equal(envValidation.snippet.includes('supersecret99'), false);
+  assert.equal(envValidation.snippet.includes('sk_live_51RealKey'), false);
+  assert.ok(envValidation.snippet.includes('DATABASE_URL=[REDACTED]'));
+
+  const redacted = redactEnvSnippet(envBody);
+  assert.equal(redacted.includes('supersecret99'), false);
+
+  const htmlDisguisedAsEnv = validateSensitivePathContent('/.env', spaCatchAllHtml, 'text/html');
+  assert.equal(htmlDisguisedAsEnv.valid, false);
+
+  const gitHead = validateSensitivePathContent('/.git/HEAD', 'ref: refs/heads/main\n', 'text/plain');
+  assert.equal(gitHead.valid, true);
+  assert.ok(gitHead.snippet.includes('refs/heads/main'));
+});
+
+test('inspectHtmlCodeSignals & inspectJsBundleText extract APIs, source maps, and redact secrets safely', () => {
+  const html = `
+    <!doctype html>
+    <html>
+      <head><title>Test</title></head>
+      <body>
+        <!-- TODO: remove debug admin bypass token before prod -->
+        <!-- Normal navigation comment -->
+        <form action="/api/v1/login">
+          <input type="hidden" name="csrf_token" value="safe_csrf_xyz" />
+          <input type="hidden" name="admin_api_key" value="super_secret_admin_key_987654" />
+        </form>
+        <script src="/assets/main.js"></script>
+        <script src="https://cdn.thirdparty.example/analytics.js"></script>
+        <script>fetch('/api/users/me');</script>
+      </body>
+    </html>
+  `;
+  const htmlSignals = inspectHtmlCodeSignals(html, 'https://target.example/app');
+  assert.equal(htmlSignals.suspiciousComments.length, 1);
+  assert.ok(htmlSignals.suspiciousComments[0].includes('TODO:'));
+  assert.equal(htmlSignals.suspiciousHiddenInputs.length, 1);
+  assert.equal(htmlSignals.suspiciousHiddenInputs[0].name, 'admin_api_key');
+  assert.equal(htmlSignals.suspiciousHiddenInputs[0].preview.includes('super_secret_admin_key_987654'), false);
+  assert.ok(htmlSignals.suspiciousHiddenInputs[0].preview.includes('****'));
+  assert.deepEqual(htmlSignals.sameOriginScriptUrls, ['https://target.example/assets/main.js']);
+  assert.ok(htmlSignals.discoveredApiEndpoints.includes('/api/v1/login'));
+  assert.ok(htmlSignals.discoveredApiEndpoints.includes('/api/users/me'));
+
+  const fakeAws = 'AKIA1234567890ABCDEF';
+  const fakeStripe = 'sk_live_51AbCdEfGhIjKlMnOpQr';
+  const jsText = `
+    const cfg = { aws: "${fakeAws}", stripe: "${fakeStripe}", ep: "/graphql" };
+    //# sourceMappingURL=main.js.map
+  `;
+  const jsFindings = inspectJsBundleText(jsText, 'https://target.example/assets/main.js');
+  assert.equal(jsFindings.hasSourceMap, true);
+  assert.equal(jsFindings.sourceMapUrl, 'main.js.map');
+  assert.ok(jsFindings.discoveredApiEndpoints.includes('/graphql'));
+  assert.equal(jsFindings.redactedSecrets.length, 2);
+  for (const sec of jsFindings.redactedSecrets) {
+    assert.equal(sec.maskedPreview.includes(fakeAws), false);
+    assert.equal(sec.maskedPreview.includes(fakeStripe), false);
+    assert.ok(sec.maskedPreview.includes('****'));
+  }
+  assert.equal(redactSecretMatch(fakeAws).includes('67890ABCD'), false);
+});
+
+test('evaluateCorsHeaders flags reflected untrusted origin and wildcard+credentials', () => {
+  const reflected = evaluateCorsHeaders('https://originsec-cors-probe.example', 'true');
+  assert.equal(reflected.vulnerable, true);
+
+  const wildcardCreds = evaluateCorsHeaders('*', 'true');
+  assert.equal(wildcardCreds.vulnerable, true);
+
+  const safe = evaluateCorsHeaders('https://trusted.example', 'false');
+  assert.equal(safe.vulnerable, false);
+});
+
+test('analyzeAllCategories emits DAST findings for legacy TLS, CORS reflection, JS secrets, HTML signals, and GraphQL introspection', () => {
+  const coverage = makeCoverage();
+  const res = analyzeAllCategories(
+    {
+      scanId: 'scan_dast_1',
+      ownerUid: 'user_1',
+      targetUrl: 'https://dast.example/',
+      finalUrl: 'https://dast.example/',
+      isHttps: true,
+      httpRedirectsToHttps: true,
+      headers: { 'content-type': 'text/html' },
+      setCookieHeaders: [],
+      tls: {
+        available: true,
+        authorized: true,
+        protocol: 'TLSv1.3',
+        cipher: 'TLS_AES_256_GCM_SHA384',
+        issuer: 'DigiCert',
+        subject: 'dast.example',
+        validFrom: '2026-01-01T00:00:00Z',
+        validTo: '2027-01-01T00:00:00Z',
+        daysRemaining: 90,
+        hostnameMatch: true,
+      },
+      dns: { resolved: true, aRecords: ['93.184.216.34'], aaaaRecords: [], mxRecords: [], txtRecords: [], caaRecords: [], hasSpf: true, hasDmarc: true },
+      mixedContentUrls: [],
+      hasSecurityTxt: true,
+      hasRobotsTxt: true,
+      hasSitemapXml: true,
+      sensitivePathsExposed: ['/.env'],
+      sensitivePathDetails: [{ path: '/.env', statusCode: 200, snippet: 'DB_PASS=[REDACTED]' }],
+      tlsProtocols: { tls10Supported: true, tls11Supported: false },
+      corsProbe: {
+        testedOrigin: 'https://originsec-cors-probe.example',
+        allowOrigin: 'https://originsec-cors-probe.example',
+        allowCredentials: true,
+        vulnerable: true,
+      },
+      jsSourceMapsExposed: ['https://dast.example/app.js (app.js.map)'],
+      jsRedactedSecrets: [{ scriptUrl: 'https://dast.example/app.js', type: 'AWS Access Key ID', maskedPreview: 'AKIA1****CDEF' }],
+      htmlSuspiciousComments: ['TODO: bypass auth in staging'],
+      htmlSuspiciousHiddenInputs: [{ name: 'debug_token', preview: 'tok_a****1234' }],
+      graphqlIntrospection: {
+        tested: true,
+        endpoint: '/graphql',
+        enabled: true,
+        typeCount: 18,
+      },
+    },
+    {
+      scanId: 'scan_dast_1',
+      ownerUid: 'user_1',
+      targetUrl: 'https://dast.example/',
+      finalUrl: 'https://dast.example/',
+      html: '<!doctype html><html lang="en"><head><title>DAST Test</title></head><body><h1>DAST</h1></body></html>',
+      htmlSizeBytes: 98,
+      ttfbMs: 120,
+      warmTtfbMs: 100,
+      totalResponseTimeMs: 160,
+      statusCode: 200,
+      redirectCount: 0,
+      headers: { 'content-type': 'text/html' },
+      brokenInternalLinks: [],
+      brokenImages: [],
+      lighthouse: { available: false, source: 'not_configured', strategy: 'mobile', dataType: 'none' },
+    },
+    coverage
+  );
+
+  for (const ruleId of ['SEC_TLS_LEGACY', 'SEC_CORS_MISCONFIG', 'SEC_JS_SECRETS', 'SEC_HTML_EXPOSURE', 'SEC_GRAPHQL_INTROSPECTION']) {
+    const f = res.findings.find((item) => item.ruleId === ruleId);
+    assert.ok(f, `Expected finding ${ruleId}`);
+    assert.equal(f.status, 'open');
+  }
+  const envFinding = res.findings.find((f) => f.ruleId === 'SEC_EXPOSED_SENSITIVE_PATHS');
+  assert.ok(envFinding && envFinding.evidence.includes('DB_PASS=[REDACTED]'));
+});
+
+test('extractCodeFixesFromMarkdown parses fenced remediation snippets with headings', () => {
+  const md = [
+    '### Nginx Security Headers',
+    '```nginx',
+    'add_header Content-Security-Policy "default-src \'self\'" always;',
+    '```',
+    '### Express CORS Allowlist',
+    '```ts',
+    'app.use(cors({ origin: ["https://originsec.vercel.app"] }));',
+    '```',
+  ].join('\n');
+
+  const fixes = extractCodeFixesFromMarkdown(md);
+  assert.equal(fixes.length, 2);
+  assert.equal(fixes[0].title, 'Nginx Security Headers');
+  assert.equal(fixes[0].language, 'nginx');
+  assert.ok(fixes[0].code.includes('Content-Security-Policy'));
+  assert.equal(fixes[1].title, 'Express CORS Allowlist');
+  assert.equal(fixes[1].language, 'ts');
 });
 
 

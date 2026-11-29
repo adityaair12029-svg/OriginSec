@@ -75,6 +75,7 @@ export const ORDERED_PROGRESS_STAGES = [
   'Inspecting TLS certificate',
   'Checking HTTP headers & cookies',
   'Fetching auxiliary policy files',
+  'Running DAST code & API probes',
   'Analysing homepage DOM',
   'Crawling same-origin pages',
   'Evaluating frontend & accessibility',
